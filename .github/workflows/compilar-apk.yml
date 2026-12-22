@@ -1,0 +1,141 @@
+# Compila el APK de Leer luego.
+#
+# Cuándo se ejecuta:
+#   - Al subir cambios a main.
+#   - A mano: pestaña Actions › «Compilar APK» › Run workflow.
+#   - Al crear una etiqueta v* (ej. v1.0.0): además publica el APK en una Release.
+#
+# Dónde está el APK:
+#   - Actions › la ejecución › sección «Artifacts» › LeerLuego.
+#   - Con etiqueta v*: en la pestaña Releases.
+#
+# Firma (opcional, recomendado): si defines los secretos ANDROID_KEYSTORE_BASE64,
+# ANDROID_KEYSTORE_PASSWORD, ANDROID_KEY_ALIAS y ANDROID_KEY_PASSWORD, se genera un APK
+# de release firmado siempre con tu clave (así puedes actualizar sin desinstalar).
+# Sin secretos se genera un APK de depuración (cada ejecución usa una clave distinta).
+
+name: Compilar APK
+
+on:
+  push:
+    branches: [main]
+    paths-ignore:
+      - '**.md'
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write   # necesario solo para publicar la Release con etiqueta v*
+
+concurrency:
+  group: apk-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  apk:
+    name: APK · Leer luego
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+
+    steps:
+      - name: Descargar el código
+        uses: actions/checkout@v4
+
+      - name: Instalar Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+
+      - name: Instalar Java 21
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 21
+
+      # Si en el repo solo está subido el zip (leer-luego.zip), lo descomprime aquí.
+      - name: Descomprimir el proyecto si viene en zip
+        run: |
+          set -e
+          if [ ! -f package.json ]; then
+            ZIP=$(ls *.zip 2>/dev/null | head -1 || true)
+            if [ -z "$ZIP" ]; then
+              echo "::error::No hay package.json ni ningún .zip en la raíz del repositorio."
+              exit 1
+            fi
+            echo "Descomprimiendo $ZIP"
+            rm -rf "$RUNNER_TEMP/zip" && mkdir -p "$RUNNER_TEMP/zip"
+            unzip -q "$ZIP" -d "$RUNNER_TEMP/zip"
+            SRC=$(dirname "$(find "$RUNNER_TEMP/zip" -name package.json -not -path '*/node_modules/*' | head -1)")
+            cp -a "$SRC"/. .
+          fi
+          ls -la
+
+      # El runner ya trae el SDK de Android; solo aceptamos licencias y ponemos platform-tools
+      # (el paquete «tools» que instalaba por defecto ya no existe y hacía fallar este paso).
+      - name: Instalar Android SDK
+        uses: android-actions/setup-android@v3
+        with:
+          packages: 'platform-tools'
+
+      - name: Caché de Gradle
+        uses: actions/cache@v4
+        with:
+          path: |
+            ~/.gradle/caches
+            ~/.gradle/wrapper
+          key: gradle-leerluego-${{ hashFiles('package.json', '*.zip') }}
+          restore-keys: gradle-leerluego-
+
+      - name: Preparar proyecto Android (npm run setup)
+        run: npm run setup
+
+      - name: Compilar APK
+        working-directory: android
+        env:
+          KS_B64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          KS_PASS: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          KEY_PASS: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -e
+          chmod +x gradlew
+          VERSION="${GITHUB_REF_NAME#v}"
+          [[ "$GITHUB_REF" == refs/tags/v* ]] || VERSION="build${GITHUB_RUN_NUMBER}"
+          mkdir -p "$GITHUB_WORKSPACE/salida"
+          DEST="$GITHUB_WORKSPACE/salida/LeerLuego-${VERSION}.apk"
+
+          if [ -n "$KS_B64" ]; then
+            echo "Compilando APK de release firmado con tu clave"
+            ./gradlew assembleRelease --no-daemon
+            echo "$KS_B64" | base64 -d > "$RUNNER_TEMP/clave.jks"
+            BT=$(ls -d "$ANDROID_HOME"/build-tools/* | sort -V | tail -1)
+            "$BT/zipalign" -p -f 4 app/build/outputs/apk/release/app-release-unsigned.apk "$RUNNER_TEMP/alineado.apk"
+            "$BT/apksigner" sign --ks "$RUNNER_TEMP/clave.jks" --ks-pass env:KS_PASS \
+              --ks-key-alias "$KEY_ALIAS" --key-pass env:KEY_PASS --out "$DEST" "$RUNNER_TEMP/alineado.apk"
+            "$BT/apksigner" verify "$DEST"
+            rm -f "$RUNNER_TEMP/clave.jks"
+          else
+            echo "Sin secretos de firma: compilando APK de depuración"
+            # clave de depuración fija: así cada versión nueva se instala ENCIMA de la anterior sin perder datos
+            KSF=$(find "$GITHUB_WORKSPACE" -maxdepth 3 -path '*/keystore/debug.keystore' -not -path '*/node_modules/*' | head -1)
+            if [ -n "$KSF" ]; then mkdir -p ~/.android && cp "$KSF" ~/.android/debug.keystore; echo "Usando clave fija: $KSF"; fi
+            ./gradlew assembleDebug --no-daemon
+            cp app/build/outputs/apk/debug/app-debug.apk "$DEST"
+          fi
+          echo "APK_PATH=$DEST" >> "$GITHUB_ENV"
+          ls -lh "$DEST"
+
+      - name: Subir el APK (Artifacts)
+        uses: actions/upload-artifact@v4
+        with:
+          name: LeerLuego
+          path: ${{ env.APK_PATH }}
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publicar en Release (solo con etiqueta v*)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: ${{ env.APK_PATH }}
+          
